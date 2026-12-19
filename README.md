@@ -2,6 +2,8 @@
 
 # FineData MCP Server
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-quality-network-finedata-mcp-c9083f5a/badge.svg)](https://www.tensorblock.co/mcp/servers/github-quality-network-finedata-mcp-c9083f5a)
+
 MCP (Model Context Protocol) server for [FineData](https://finedata.ai) web scraping API.
 
 Enables AI agents (Claude, Cursor, GPT, …) to fetch pages that need a full
