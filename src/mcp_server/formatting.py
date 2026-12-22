@@ -29,6 +29,17 @@ def _content_from_result(result: ScrapeResult) -> str:
         return truncate_text(str(data["markdown"]))
     if data.get("text"):
         return truncate_text(str(data["text"]))
+    ctype = str(data.get("content_type") or "")
+    if ctype:
+        # Binary file (PDF without a text layer, image, archive): body is
+        # base64 — not useful as text for an agent.
+        meta = data.get("metadata") or {}
+        note = f"[binary file: {ctype}, ~{len(result.body or '') * 3 // 4} bytes"
+        if meta.get("pdf_text_empty"):
+            note += "; PDF has no text layer (scanned image), OCR is not supported"
+        elif meta.get("pdf_error"):
+            note += f"; PDF text extraction failed: {meta['pdf_error']}"
+        return note + "]"
     return truncate_text(result.body or "")
 
 

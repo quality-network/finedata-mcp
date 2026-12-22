@@ -19,8 +19,8 @@ from __future__ import annotations
 # may override the engine and force residential/mobile for some domains.
 
 SERVER_INSTRUCTIONS = """
-FineData retrieves public or user-authorized web pages and returns AI-ready
-markdown or structured data.
+Retrieves public or user-authorized web pages and returns AI-ready markdown or
+structured data.
 
 scrape_url reads one URL synchronously (GET only). send_http_request sends
 POST/PUT/PATCH/DELETE through the same pipeline, for form submissions or write

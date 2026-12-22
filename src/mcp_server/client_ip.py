@@ -1,16 +1,14 @@
 """Extract the real client IP from an incoming MCP HTTP request.
 
 This package is published independently of the gateway and must not import
-from it. The hop-selection rules are the same as
-``gateway/utils/network.py::get_client_ip`` when forwarded headers are
-trusted (our ingress is the last hop on ``mcp.finedata.ai``):
+from it. ``mcp.finedata.ai`` is not behind Cloudflare, so ``CF-Connecting-IP``
+is caller-controlled and is ignored. Trusted hops (our ingress is the last
+hop):
 
-1. ``CF-Connecting-IP`` if present (Cloudflare overwrites it; unused on
-   ``mcp.finedata.ai``, which is not behind Cloudflare).
-2. The RIGHTMOST ``X-Forwarded-For`` hop — the address our ingress appended,
+1. The RIGHTMOST ``X-Forwarded-For`` hop — the address our ingress appended,
    not the left-most client-supplied entry.
-3. ``X-Real-IP``.
-4. The socket peer.
+2. ``X-Real-IP``.
+3. The socket peer.
 
 stdio (local launch) has no HTTP request: callers get ``None`` and must not
 crash.
@@ -19,10 +17,15 @@ crash.
 from __future__ import annotations
 
 import ipaddress
+import logging
 from typing import Any, Optional
+
+from .config import canonical_host, get_config
 
 # Internal hop header. Not part of the public scrape schema.
 MCP_CLIENT_IP_HEADER = "X-FineData-MCP-Client-IP"
+
+logger = logging.getLogger("finedata-mcp.client_ip")
 
 
 def rightmost_forwarded_hop(forwarded_for: str) -> Optional[str]:
@@ -57,10 +60,6 @@ def extract_client_ip(request: Any) -> Optional[str]:
         return None
 
     headers = getattr(request, "headers", None)
-    cf_ip = _header(headers, "CF-Connecting-IP")
-    if cf_ip:
-        return cf_ip
-
     forwarded = _header(headers, "X-Forwarded-For")
     hop = rightmost_forwarded_hop(forwarded) if forwarded else None
     if hop:
@@ -121,3 +120,25 @@ def hop_headers_from_context(ctx: Any) -> dict[str, str]:
     except ValueError:
         return {}
     return {MCP_CLIENT_IP_HEADER: ip}
+
+
+def dealer_base_url_from_context(ctx: Any) -> Optional[str]:
+    """``https://<host>`` when the request's own ``Host`` is a dealer host.
+
+    The gateway admits an external key only on the host it was issued for
+    (``api_keys.api_host``), so a white-label caller must reach the gateway
+    under that same host rather than through FINEDATA_API_URL. The raw ``Host``
+    header is the only input: ``X-Forwarded-Host`` is caller-written, and the
+    host is taken from the allowlist, never composed from request text.
+
+    ``None`` — no HTTP request (stdio), no/invalid ``Host``, or a host outside
+    FINEDATA_MCP_DEALER_HOSTS — keeps the default URL.
+    """
+    request = http_request_from_context(ctx)
+    if request is None:
+        return None
+    host = canonical_host(_header(getattr(request, "headers", None), "Host"))
+    if not host or host not in get_config(require_api_key=False).dealer_hosts:
+        return None
+    logger.info("dealer host %s: gateway calls go to https://%s", host, host)
+    return f"https://{host}"

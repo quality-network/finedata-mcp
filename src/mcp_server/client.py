@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import http.cookiejar
 import logging
 from dataclasses import dataclass, field
 from typing import Any, Optional
+from urllib.parse import quote
 
 import httpx
 
@@ -14,6 +17,17 @@ from .config import get_config
 logger = logging.getLogger(__name__)
 
 CONTENT_TRUNCATE_CHARS = 60_000
+
+# Attribution headers (WP-EXT-KEYS-STATS-1, §Атрибуция): the gateway labels the
+# reservation ``mcp:<tool>`` off these two. They ride the same per-call clone as
+# the client IP, so a cached client never carries another caller's label.
+MCP_CLIENT_HEADER = "X-FineData-Client"
+MCP_TOOL_HEADER = "X-FineData-Mcp-Tool"
+MCP_CLIENT_VALUE = "mcp"
+
+
+def mcp_call_headers(tool: str) -> dict[str, str]:
+    return {MCP_CLIENT_HEADER: MCP_CLIENT_VALUE, MCP_TOOL_HEADER: tool}
 
 
 class FineDataAPIError(Exception):
@@ -155,58 +169,188 @@ def _error_message_from_body(status_code: int, body: Any) -> str:
     return f"Request failed with status {status_code}"
 
 
+class _RejectCookies(http.cookiejar.CookieJar):
+    """Drop every Set-Cookie so a shared client cannot replay another tenant."""
+
+    def extract_cookies(self, response, request) -> None:  # type: ignore[no-untyped-def]
+        return
+
+    def set_cookie(self, cookie) -> None:  # type: ignore[no-untyped-def]
+        return
+
+    def add_cookie_header(self, request) -> None:  # type: ignore[no-untyped-def]
+        return
+
+
+class _HttpTransport:
+    """Holds one httpx.AsyncClient. Clones borrow it; only the owner closes it.
+
+    Auth and per-call hop headers never go on this client: they are sent on
+    each request so concurrent callers cannot see each other's credentials.
+    Cookies are rejected for the same reason: one tenant's Set-Cookie must
+    not ride the next caller's request.
+    """
+
+    def __init__(self) -> None:
+        self.client: Optional[httpx.AsyncClient] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._closed = False
+        self._lock = asyncio.Lock()
+
+    async def get(self, timeout: float) -> httpx.AsyncClient:
+        if self._closed:
+            raise RuntimeError("HTTP transport is closed")
+        async with self._lock:
+            if self._closed:
+                raise RuntimeError("HTTP transport is closed")
+            loop = asyncio.get_running_loop()
+            if self.client is not None and self._client_is_stale(loop):
+                await self._drop_client()
+            if self.client is None or self.client.is_closed:
+                self.client = httpx.AsyncClient(
+                    timeout=httpx.Timeout(timeout),
+                    headers={
+                        "Content-Type": "application/json",
+                        "User-Agent": f"finedata-mcp/{__version__}",
+                    },
+                    cookies=_RejectCookies(),
+                )
+                self._loop = loop
+            return self.client
+
+    def _client_is_stale(self, loop: asyncio.AbstractEventLoop) -> bool:
+        if self.client is None:
+            return False
+        if self.client.is_closed:
+            return True
+        if self._loop is None:
+            return False
+        return self._loop is not loop or self._loop.is_closed()
+
+    async def _drop_client(self) -> None:
+        client = self.client
+        self.client = None
+        self._loop = None
+        if client is None or client.is_closed:
+            return
+        try:
+            await client.aclose()
+        except Exception:
+            # The creating loop may already be closed; replace the client anyway.
+            pass
+
+    async def aclose(self, *, permanent: bool = False) -> None:
+        async with self._lock:
+            if permanent:
+                self._closed = True
+            await self._drop_client()
+
+
 class FineDataClient:
-    def __init__(self, api_key: Optional[str] = None, api_url: Optional[str] = None):
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        api_url: Optional[str] = None,
+        *,
+        _transport: Optional[_HttpTransport] = None,
+        _owns_transport: bool = True,
+        _shared: bool = False,
+    ):
         config = get_config(require_api_key=False)
         self.api_url = (api_url or config.api_url).rstrip("/")
         self.api_key = api_key if api_key is not None else config.api_key
         self.timeout = config.timeout
-        self._client: Optional[httpx.AsyncClient] = None
+        self._shared = _shared
+        if _transport is None:
+            self._transport = _HttpTransport()
+            self._owns_transport = True
+        else:
+            self._transport = _transport
+            self._owns_transport = _owns_transport
         # Per-call hop headers. Never written onto the shared httpx client:
         # two users on a cached FineDataClient must not see each other's IP.
         self._call_headers: dict[str, str] = {}
 
+    def _clone(
+        self,
+        *,
+        api_key: Optional[str] = None,
+        api_url: Optional[str] = None,
+        call_headers: Optional[dict[str, str]] = None,
+    ) -> "FineDataClient":
+        clone = FineDataClient(
+            api_key=self.api_key if api_key is None else api_key,
+            api_url=self.api_url if api_url is None else api_url,
+            _transport=self._transport,
+            _owns_transport=False,
+            _shared=self._shared,
+        )
+        if call_headers is not None:
+            clone._call_headers = call_headers
+        return clone
+
     def with_api_key(self, api_key: str) -> "FineDataClient":
-        return FineDataClient(api_key=api_key, api_url=self.api_url)
+        return self._clone(api_key=api_key)
+
+    def with_api_url(self, api_url: str) -> "FineDataClient":
+        """Return a clone that sends this call to ``api_url`` instead.
+
+        Used for a dealer host: the gateway admits the key only on the host it
+        was issued for, so the call has to arrive under that host. The shared
+        client from ``get_client`` must keep the default URL.
+        """
+        return self._clone(api_url=api_url, call_headers=dict(self._call_headers))
 
     def with_call_headers(self, headers: dict[str, str]) -> "FineDataClient":
         """Return a client that sends ``headers`` on each HTTP call.
 
         Empty headers reuse this instance (nothing to leak). Non-empty headers
         always clone: the cached client from ``get_client`` must stay clean.
+        The clone borrows the same httpx transport; it does not open a new one.
         """
         cleaned = {k: v for k, v in headers.items() if v}
         if not cleaned:
             return self
-        clone = FineDataClient(api_key=self.api_key, api_url=self.api_url)
-        clone._call_headers = cleaned
-        return clone
+        return self._clone(call_headers=cleaned)
 
-    def _request_headers(self) -> dict[str, str] | None:
-        return self._call_headers or None
+    def _auth_headers(self) -> dict[str, str]:
+        if not self.api_key:
+            return {}
+        if self.api_key.startswith("fd_"):
+            return {
+                "x-api-key": self.api_key,
+                "Authorization": f"Bearer {self.api_key}",
+            }
+        return {"Authorization": f"Bearer {self.api_key}"}
+
+    def _http_headers(self) -> dict[str, str] | None:
+        merged = {**self._auth_headers(), **self._call_headers}
+        return merged or None
+
+    def with_tool(self, tool: str) -> "FineDataClient":
+        """Label the calls of ``tool`` as MCP traffic (attribution only).
+
+        Always clones: the shared client from ``get_client`` must stay clean.
+        """
+        return self._clone(
+            call_headers={**self._call_headers, **mcp_call_headers(tool)}
+        )
 
     async def _get_client(self) -> httpx.AsyncClient:
-        if self._client is None or self._client.is_closed:
-            headers = {
-                "Content-Type": "application/json",
-                "User-Agent": f"finedata-mcp/{__version__}",
-            }
-            if self.api_key:
-                if self.api_key.startswith("fd_"):
-                    headers["x-api-key"] = self.api_key
-                    headers["Authorization"] = f"Bearer {self.api_key}"
-                else:
-                    headers["Authorization"] = f"Bearer {self.api_key}"
-            self._client = httpx.AsyncClient(
-                timeout=httpx.Timeout(self.timeout + 30),
-                headers=headers,
-            )
-        return self._client
+        # Shared clones must not keep a closed process transport: look up the
+        # current one so a shutdown cannot leave an orphan that recreates a client.
+        transport = _get_process_transport() if self._shared else self._transport
+        return await transport.get(self.timeout + 30)
 
     async def close(self) -> None:
-        if self._client and not self._client.is_closed:
-            await self._client.aclose()
-            self._client = None
+        if self._owns_transport:
+            await self._transport.aclose()
+
+    async def __aenter__(self) -> "FineDataClient":
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.close()
 
     async def _raise_for_status(self, response: httpx.Response) -> None:
         if response.status_code < 400:
@@ -249,7 +393,7 @@ class FineDataClient:
             response = await client.post(
                 f"{self.api_url}/api/v1/scrape",
                 json=payload,
-                headers=self._request_headers(),
+                headers=self._http_headers(),
             )
             if response.status_code in (401, 402, 422, 429):
                 await self._raise_for_status(response)
@@ -296,7 +440,7 @@ class FineDataClient:
         response = await client.post(
             f"{self.api_url}/api/v1/async/scrape",
             json=payload,
-            headers=self._request_headers(),
+            headers=self._http_headers(),
         )
         await self._raise_for_status(response)
         data = response.json()
@@ -313,7 +457,7 @@ class FineDataClient:
         client = await self._get_client()
         response = await client.get(
             f"{self.api_url}/api/v1/async/jobs/{job_id}",
-            headers=self._request_headers(),
+            headers=self._http_headers(),
         )
         await self._raise_for_status(response)
         data = response.json()
@@ -321,7 +465,7 @@ class FineDataClient:
         if data.get("result"):
             r = data["result"]
             result = self._parse_scrape_result(r, r.get("status_code", 0))
-            if not result.tokens_used:
+            if r.get("tokens_used") is None:
                 result.tokens_used = int(data.get("tokens_used") or 0)
         return AsyncJob(
             job_id=data["job_id"],
@@ -338,7 +482,7 @@ class FineDataClient:
         client = await self._get_client()
         response = await client.delete(
             f"{self.api_url}/api/v1/async/jobs/{job_id}",
-            headers=self._request_headers(),
+            headers=self._http_headers(),
         )
         await self._raise_for_status(response)
         if response.content:
@@ -353,7 +497,7 @@ class FineDataClient:
         response = await client.get(
             f"{self.api_url}/api/v1/async/jobs",
             params={"limit": limit, "offset": offset},
-            headers=self._request_headers(),
+            headers=self._http_headers(),
         )
         await self._raise_for_status(response)
         return response.json()
@@ -372,7 +516,7 @@ class FineDataClient:
         response = await client.post(
             f"{self.api_url}/api/v1/async/batch",
             json=payload,
-            headers=self._request_headers(),
+            headers=self._http_headers(),
         )
         await self._raise_for_status(response)
         return response.json()
@@ -381,7 +525,7 @@ class FineDataClient:
         client = await self._get_client()
         response = await client.get(
             f"{self.api_url}/api/v1/async/batch/{batch_id}",
-            headers=self._request_headers(),
+            headers=self._http_headers(),
         )
         await self._raise_for_status(response)
         return response.json()
@@ -390,21 +534,77 @@ class FineDataClient:
         client = await self._get_client()
         response = await client.get(
             f"{self.api_url}/api/v1/usage",
-            headers=self._request_headers(),
+            headers=self._http_headers(),
+        )
+        await self._raise_for_status(response)
+        return response.json()
+
+    async def serp(
+        self,
+        q: str,
+        gl: str = "us",
+        hl: str = "en",
+        start: int = 0,
+        num: int = 10,
+        include_html: bool = False,
+    ) -> dict[str, Any]:
+        """Run a Google search via POST /api/v1/serp and return the JSON body."""
+        client = await self._get_client()
+        response = await client.post(
+            f"{self.api_url}/api/v1/serp",
+            json={
+                "q": q,
+                "gl": gl,
+                "hl": hl,
+                "start": start,
+                "num": num,
+                "include_html": include_html,
+            },
+            headers=self._http_headers(),
+        )
+        await self._raise_for_status(response)
+        return response.json()
+
+    async def serp_links(self, search_id: str) -> dict[str, Any]:
+        """Re-read a SERP with late-resolved links via GET /api/v1/serp/{id}."""
+        client = await self._get_client()
+        response = await client.get(
+            f"{self.api_url}/api/v1/serp/{quote(search_id, safe='')}",
+            headers=self._http_headers(),
         )
         await self._raise_for_status(response)
         return response.json()
 
 
-_client: Optional[FineDataClient] = None
+_process_transport: Optional[_HttpTransport] = None
+
+
+def _get_process_transport() -> _HttpTransport:
+    global _process_transport
+    if _process_transport is None:
+        _process_transport = _HttpTransport()
+    return _process_transport
+
+
+async def close_shared_http() -> None:
+    """Close the process-wide httpx client used by ``get_client``."""
+    global _process_transport
+    if _process_transport is not None:
+        await _process_transport.aclose(permanent=True)
+        _process_transport = None
 
 
 def get_client(api_key: Optional[str] = None) -> FineDataClient:
-    """Return a client. If api_key is set, return a fresh keyed client."""
-    global _client
+    """Return a client. If api_key is set, return a fresh keyed client.
+
+    Every instance borrows the process-wide httpx transport. Per-call clones
+    from ``with_api_key`` / ``with_call_headers`` do not open another client.
+    """
+    base = FineDataClient(
+        _transport=_get_process_transport(),
+        _owns_transport=False,
+        _shared=True,
+    )
     if api_key:
-        base = _client or FineDataClient()
         return base.with_api_key(api_key)
-    if _client is None:
-        _client = FineDataClient()
-    return _client
+    return base

@@ -11,12 +11,64 @@ Environment variables:
   protected-resource document and decides where that document is served, so the
   origin alone makes the server advertise an identifier that is not itself.
 - FINEDATA_JWT_SECRET: Shared secret to verify OAuth access tokens (aud=mcp)
+- FINEDATA_MCP_DEALER_HOSTS: comma-separated white-label dealer hosts. A
+  request whose own ``Host`` is on this list goes to the gateway over that host,
+  so a key bound to ``api_keys.api_host`` passes the gateway's host admission.
+  Empty (default) keeps every call on FINEDATA_API_URL. Must mirror the
+  gateway's EXT_BILLING_HOSTS.
 """
 
 from __future__ import annotations
 
+import logging
 import os
+import re
 from dataclasses import dataclass
+
+logger = logging.getLogger(__name__)
+
+# One DNS label: letters/digits/hyphen, no leading or trailing hyphen.
+# Same rule as gateway/services/billing_ext_hosts.py::canonical_host — the
+# package is published independently and must not import from the gateway.
+_LABEL = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)$")
+_MAX_HOST = 253
+
+
+def canonical_host(value: str | None) -> str | None:
+    """Lowercase host without a port; ``None`` for an empty or invalid value.
+
+    ``Host`` may carry a port (``dealer.example:8443``) and any case; both are
+    noise for the comparison. A value that is not a hostname is not a host.
+    """
+    if not value:
+        return None
+    host = value.strip().lower()
+    if host.startswith("["):  # IPv6 literal: never a dealer hostname
+        return None
+    if host.count(":") == 1:
+        host, _, port = host.partition(":")
+        if not port.isdigit():
+            return None
+    elif ":" in host:
+        return None
+    if host.endswith("."):
+        host = host[:-1]
+    if not host or len(host) > _MAX_HOST:
+        return None
+    if any(not _LABEL.match(label) for label in host.split(".")):
+        return None
+    return host
+
+
+def _parse_dealer_hosts(raw: str) -> frozenset[str]:
+    hosts = set()
+    for item in (raw or "").split(","):
+        host = canonical_host(item)
+        if host:
+            hosts.add(host)
+        elif item.strip():
+            logger.warning("FINEDATA_MCP_DEALER_HOSTS: ignoring invalid host %r", item)
+    return frozenset(hosts)
 
 
 @dataclass
@@ -30,6 +82,7 @@ class Config:
     resource_url: str | None
     jwt_secret: str | None
     jwt_algorithm: str
+    dealer_hosts: frozenset[str] = frozenset()
 
     @classmethod
     def from_env(cls, *, require_api_key: bool = True) -> "Config":
@@ -51,6 +104,9 @@ class Config:
             or os.environ.get("JWT_SECRET")
             or None,
             jwt_algorithm=os.environ.get("FINEDATA_JWT_ALGORITHM", "HS256"),
+            dealer_hosts=_parse_dealer_hosts(
+                os.environ.get("FINEDATA_MCP_DEALER_HOSTS", "")
+            ),
         )
 
 

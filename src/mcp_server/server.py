@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import logging
 import sys
+from contextlib import asynccontextmanager
 from typing import Annotated, Any, Optional
 
 from mcp.server.auth.middleware.auth_context import get_access_token
@@ -16,8 +18,19 @@ from mcp.types import ImageContent, TextContent, ToolAnnotations
 from pydantic import AnyHttpUrl, Field
 
 from . import __version__
-from .client import FineDataAPIError, FineDataClient, ScrapeOptions, get_client
-from .client_ip import hop_headers_from_context
+from .a2a_app import credential_from_request, register_a2a
+from .client import (
+    FineDataAPIError,
+    FineDataClient,
+    ScrapeOptions,
+    close_shared_http,
+    get_client,
+)
+from .client_ip import (
+    dealer_base_url_from_context,
+    hop_headers_from_context,
+    http_request_from_context,
+)
 from .config import get_config
 from .escalation import SERVER_INSTRUCTIONS
 from .formatting import (
@@ -27,6 +40,7 @@ from .formatting import (
     options_from_args,
     truncate_text,
 )
+from .publish import install as install_publish_identity
 
 logger = logging.getLogger("finedata-mcp")
 
@@ -159,15 +173,38 @@ def _resolve_api_key(explicit: Optional[str] = None) -> str:
     )
 
 
-def _client(ctx: Context | None = None) -> FineDataClient:
+def _client(ctx: Context | None = None, tool: str | None = None) -> FineDataClient:
     """Keyed API client for this tool call.
 
     The keyed client from ``get_client`` must not store the caller IP: that
     value is per-request. Hop headers are applied on a clone via
     ``with_call_headers`` and sent on each HTTP call, not on the shared
-    httpx client.
+    httpx client. ``tool`` adds the two attribution headers (§Атрибуция): they
+    only label the gateway's own usage statistics and change no auth or quota.
+
+    A request that arrived on a white-label dealer host is routed to that same
+    host (``with_api_url``), so the gateway's key-to-host admission sees the
+    host the key was issued for. Off the allowlist — and in stdio, where there
+    is no request at all — the default ``FINEDATA_API_URL`` stays.
     """
-    return get_client(_resolve_api_key()).with_call_headers(hop_headers_from_context(ctx))
+    request = http_request_from_context(ctx)
+    explicit = None
+    if request is not None and get_access_token() is None:
+        # HTTP without OAuth settings: the SDK verified nothing, so the caller's
+        # own key is the only credential. Never fall back to FINEDATA_API_KEY —
+        # that would bill every caller to the server's owner.
+        explicit = credential_from_request(request)
+        if not explicit:
+            raise FineDataAPIError(
+                401, "No API key. Send Authorization: Bearer fd_… with the request."
+            )
+    client = get_client(_resolve_api_key(explicit)).with_call_headers(
+        hop_headers_from_context(ctx)
+    )
+    dealer_url = dealer_base_url_from_context(ctx)
+    if dealer_url:
+        client = client.with_api_url(dealer_url)
+    return client.with_tool(tool) if tool else client
 
 
 def _scrape_args(
@@ -251,6 +288,8 @@ async def _perform_scrape(
     url: str,
     args: dict[str, Any],
     ctx: Context | None = None,
+    *,
+    tool: str = "scrape_url",
 ) -> list[TextContent | ImageContent]:
     """Run one request and format the outcome, safe or unsafe alike.
 
@@ -259,7 +298,7 @@ async def _perform_scrape(
     """
     try:
         options = ScrapeOptions(**options_from_args(args))
-        result = await _client(ctx).scrape(url, options)
+        result = await _client(ctx, tool).scrape(url, options)
         if not result.success:
             return format_scrape_failure(
                 url,
@@ -278,6 +317,45 @@ async def _perform_scrape(
         return format_api_error(e)
 
 
+def _close_shared_http_on_shutdown(app: Any) -> None:
+    """Close the process-wide httpx client when the Starlette app stops."""
+    original = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def lifespan(starlette_app: Any):
+        async with original(starlette_app) as state:
+            try:
+                yield state
+            finally:
+                await close_shared_http()
+
+    app.router.lifespan_context = lifespan
+
+
+def _install_shared_http_shutdown(mcp: FastMCP) -> None:
+    """Wrap HTTP/SSE app factories so shutdown closes the shared client.
+
+    A2A routes are mounted on the same Starlette app, so they share this hook.
+    ``install_publish_identity`` may already have wrapped ``streamable_http_app``;
+    wrap the current factory so both wrappers stay in place.
+    """
+    original_http = mcp.streamable_http_app
+    original_sse = mcp.sse_app
+
+    def streamable_http_app():
+        app = original_http()
+        _close_shared_http_on_shutdown(app)
+        return app
+
+    def sse_app(mount_path: str | None = None):
+        app = original_sse(mount_path)
+        _close_shared_http_on_shutdown(app)
+        return app
+
+    mcp.streamable_http_app = streamable_http_app  # type: ignore[method-assign]
+    mcp.sse_app = sse_app  # type: ignore[method-assign]
+
+
 def create_mcp(*, http_mode: bool = False) -> FastMCP:
     cfg = get_config(require_api_key=not http_mode)
 
@@ -292,7 +370,7 @@ def create_mcp(*, http_mode: bool = False) -> FastMCP:
             # client reads what to ask the authorization server for. Listing only
             # scrape:write made Cursor request exactly that, so job and usage tools
             # would have failed with 403 on a token the user had just approved. The
-            # nine tools need all three; per-path scope checks stay on the gateway.
+            # ten tools need all three; per-path scope checks stay on the gateway.
             required_scopes=["scrape:write", "jobs:read", "usage:read"],
             client_registration_options=ClientRegistrationOptions(
                 enabled=False,  # DCR lives on gateway AS
@@ -303,12 +381,8 @@ def create_mcp(*, http_mode: bool = False) -> FastMCP:
         token_verifier = _PassThroughTokenVerifier(
             cfg.jwt_secret, cfg.jwt_algorithm, resource_url=cfg.resource_url
         )
-    elif http_mode:
-        # HTTP without full OAuth metadata still accepts Bearer via custom middleware path:
-        # FastMCP requires auth settings for protected resource; if missing, rely on env key.
-        token_verifier = _PassThroughTokenVerifier(
-            cfg.jwt_secret, cfg.jwt_algorithm, resource_url=cfg.resource_url
-        )
+    # HTTP without both settings: FastMCP takes no verifier without AuthSettings, so
+    # ``_client`` reads the caller's key from each request and refuses if absent.
 
     mcp = FastMCP(
         name="finedata",
@@ -319,18 +393,31 @@ def create_mcp(*, http_mode: bool = False) -> FastMCP:
         stateless_http=True,
         json_response=True,
         auth=auth_settings,
-        token_verifier=token_verifier if auth_settings else None,
+        token_verifier=token_verifier,
     )
 
     # FastMCP takes no `version`, so serverInfo falls back to the MCP SDK's own
     # version and clients show that instead of ours (they displayed 1.29.0).
     mcp._mcp_server.version = __version__
 
+    # A white-label dealer must not see our brand in `initialize`: the response
+    # names the host the request arrived on. Native hosts keep the values above.
+    install_publish_identity(mcp)
+
     @mcp.custom_route("/health", methods=["GET"])
     async def health(_request):
         from starlette.responses import JSONResponse
 
         return JSONResponse({"status": "ok", "version": __version__})
+
+    # A2A 1.0 rides on the same Starlette app: POST /a2a and
+    # GET /.well-known/agent-card.json, same pod and ingress as the MCP endpoint.
+    register_a2a(mcp)
+
+    # FastMCP lifespan runs inside low-level Server.run(). With
+    # stateless_http=True that is once per HTTP request, so closing the shared
+    # client there would abort in-flight calls. Close it on Starlette shutdown.
+    _install_shared_http_shutdown(mcp)
 
     # No custom_route for /.well-known/oauth-protected-resource: FastMCP serves it
     # from AuthSettings above. A hand-rolled copy here is shadowed by the SDK's
@@ -344,7 +431,9 @@ def create_mcp(*, http_mode: bool = False) -> FastMCP:
         description=(
             "Read one web page and return its content, by default as markdown: an "
             "article, a product page, a listing, a catalog page, or a site's own "
-            "search-results URL. Always a GET request; the target is left unmodified.\n\n"
+            "search-results URL. Always a GET request; the target is left unmodified. "
+            "A direct link to a PDF document is returned as its extracted text in "
+            "markdown (text-layer PDFs; scanned images are not OCR'd).\n\n"
             'REQUIRED INPUT: call this tool with {"url":"https://..."}; put search '
             "terms in that URL's encoded query string (e.g. .../search?q=wireless%20headphones). "
             'It does not accept an argument named "query" or a bare '
@@ -447,7 +536,7 @@ def create_mcp(*, http_mode: bool = False) -> FastMCP:
                 extract_prompt=extract_prompt,
                 ai_content_mode=ai_content_mode,
             ),
-            ctx,
+            ctx=ctx,
         )
 
     @mcp.tool(
@@ -458,8 +547,9 @@ def create_mcp(*, http_mode: bool = False) -> FastMCP:
             "for submitting a form, calling a write API or deleting a resource.\n\n"
             "This request may change something at the other end, which is why it is a "
             "separate tool: to read a page, use scrape_url.\n\n"
-            'Send the payload as a string in "body" and set the matching '
-            '"headers", e.g. {"Content-Type": "application/json"}.\n\n'
+            'Send the payload in "body": a string is sent as is; a JSON object or '
+            'array is serialized to JSON and gets "Content-Type: application/json" '
+            "unless you set another Content-Type in \"headers\".\n\n"
             "Stealth modes consume more tokens than a plain request. Exact rates "
             "are in the documentation and via the get_usage tool."
         ),
@@ -492,7 +582,7 @@ def create_mcp(*, http_mode: bool = False) -> FastMCP:
                 examples=["POST"],
             ),
         ],
-        body: Optional[str] = None,
+        body: Optional[str | dict[str, Any] | list[Any]] = None,
         headers: Optional[dict[str, str]] = None,
         timeout: int = 120,
         max_retries: int = 5,
@@ -540,6 +630,13 @@ def create_mcp(*, http_mode: bool = False) -> FastMCP:
                 )
             ]
 
+        # MCP clients parse a JSON-looking string argument into an object before
+        # the call, so a JSON payload arrives here as dict/list, not str.
+        if body is not None and not isinstance(body, str):
+            body = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+            if not any(k.lower() == "content-type" for k in (headers or {})):
+                headers = {**(headers or {}), "Content-Type": "application/json"}
+
         return await _perform_scrape(
             url,
             _scrape_args(
@@ -577,6 +674,7 @@ def create_mcp(*, http_mode: bool = False) -> FastMCP:
                 ai_content_mode=ai_content_mode,
             ),
             ctx,
+            tool="send_http_request",
         )
 
     @mcp.tool(
@@ -638,7 +736,7 @@ def create_mcp(*, http_mode: bool = False) -> FastMCP:
         args.pop("url")
         try:
             options = ScrapeOptions(**options_from_args(args, async_formats=True))
-            job = await _client(ctx).scrape_async(url, options, callback_url=callback_url)
+            job = await _client(ctx, "scrape_async").scrape_async(url, options, callback_url=callback_url)
             text = (
                 f"Async job submitted.\n\n"
                 f"Job ID: {job.job_id}\nStatus: {job.status}\nURL: {job.url}\n"
@@ -674,7 +772,7 @@ def create_mcp(*, http_mode: bool = False) -> FastMCP:
             if job.error:
                 parts.append(f"Error: {job.error}")
             if job.result:
-                parts.append(f"Tokens used: {job.result.tokens_used or job.tokens_used}")
+                parts.append(f"Tokens used: {job.result.tokens_used}")
                 if job.result.success:
                     return format_scrape_success(job.url, job.result)  # type: ignore[arg-type]
                 parts.append(f"Result error: {job.result.error or job.result.status_code}")
@@ -854,7 +952,7 @@ def create_mcp(*, http_mode: bool = False) -> FastMCP:
                         )
                     ]
 
-            result = await _client(ctx).batch_scrape(requests, callback_url=callback_url)
+            result = await _client(ctx, "batch_scrape").batch_scrape(requests, callback_url=callback_url)
             text = (
                 f"Batch submitted.\n\n"
                 f"Batch ID: {result.get('batch_id')}\n"
@@ -928,6 +1026,92 @@ def create_mcp(*, http_mode: bool = False) -> FastMCP:
         except Exception as e:
             return format_api_error(e)
 
+    @mcp.tool(
+        title="Google Search",
+        description=(
+            "Run a Google web search and return structured results as JSON: "
+            "organic_results (position, title, link, snippet), plus people_also_ask, "
+            "related_searches, knowledge_graph, local_results, top_stories and "
+            "answer_box when Google's page carries them. One query per call.\n\n"
+            "Use this to find pages or look something up on the web; to read a page "
+            "you already have the URL for, use scrape_url.\n\n"
+            "Parameters: q is the query; gl is the country code (default 'us') and hl "
+            "the language code (default 'en'); start pages through results (0, 10, 20). "
+            "Signed-out Google serves about 10 organic results per page and no more "
+            "than three pages, so the deepest reachable position is ~30. A site: query "
+            "returns only results on that host. Tokens are charged per successful "
+            "call; see get_usage.\n\n"
+            "Each organic result has domain right away. Links are normally resolved to "
+            "real URLs in the response; when search_metadata.links_pending is true, "
+            "call get_serp_links with search_metadata.id in ~1 minute to get the "
+            "remaining real URLs for free. search_metadata.links_unresolved counts "
+            "results whose link or sitelinks are still on google.com/goto. "
+            "search_information.total_results is Google's rough estimate and varies "
+            "between identical calls; do not use it as a metric."
+        ),
+        annotations=ToolAnnotations(
+            title="Google Search",
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=True,
+        ),
+    )
+    async def google_search(
+        q: Annotated[str, Field(description="Search query (1-2048 characters).")],
+        gl: Annotated[str, Field(description="Google country code, e.g. 'us'.")] = "us",
+        hl: Annotated[str, Field(description="Google interface language, e.g. 'en'.")] = "en",
+        start: Annotated[
+            int,
+            Field(description="Result offset for paging: 0, 10 or 20.", ge=0, le=20),
+        ] = 0,
+        ctx: Context | None = None,
+    ) -> list[TextContent]:
+        try:
+            data = await _client(ctx, "google_search").serp(
+                q=q, gl=gl, hl=hl, start=start
+            )
+            return [
+                TextContent(
+                    type="text",
+                    text=truncate_text(json.dumps(data, indent=2, ensure_ascii=False)),
+                )
+            ]
+        except Exception as e:
+            return format_api_error(e)
+
+    @mcp.tool(
+        title="Google Search Links",
+        description=(
+            "Re-read a google_search result whose search_metadata.links_pending was "
+            "true: same JSON with google.com/goto links replaced by the real URLs "
+            "resolved since. Free; available for 30 minutes. If links_pending is "
+            "still true, try again later. Once it is false, resolution is over: "
+            "links_unresolved results Google gave no target for stay on /goto."
+        ),
+        annotations=ToolAnnotations(
+            title="Google Search Links",
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
+    )
+    async def get_serp_links(
+        search_id: Annotated[str, Field(description="search_metadata.id from google_search.")],
+        ctx: Context | None = None,
+    ) -> list[TextContent]:
+        try:
+            data = await _client(ctx, "get_serp_links").serp_links(search_id)
+            return [
+                TextContent(
+                    type="text",
+                    text=truncate_text(json.dumps(data, indent=2, ensure_ascii=False)),
+                )
+            ]
+        except Exception as e:
+            return format_api_error(e)
+
     return mcp
 
 
@@ -969,7 +1153,11 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(1)
 
     logger.info("Starting FineData MCP Server v%s (%s)", __version__, transport)
-    mcp.run(transport=transport)  # type: ignore[arg-type]
+    try:
+        mcp.run(transport=transport)  # type: ignore[arg-type]
+    finally:
+        # stdio has no Starlette lifespan; HTTP/SSE also land here after uvicorn stops.
+        asyncio.run(close_shared_http())
 
 
 if __name__ == "__main__":

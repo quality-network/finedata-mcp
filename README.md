@@ -14,7 +14,7 @@ browser and return clean data:
 - AI structured extraction
 - Local **stdio** or remote **Streamable HTTP** (+ OAuth 2.1)
 
-Version: **0.3.1**
+Version: **0.3.3**
 
 ## Modes
 
@@ -92,6 +92,7 @@ OAuth 2.1 (Claude.ai / ChatGPT connectors): register via AS at `https://api.fine
 | `FINEDATA_TIMEOUT` | no | `180` | HTTP client timeout (seconds) |
 | `FINEDATA_MCP_HOST` | HTTP | `0.0.0.0` | Bind host |
 | `FINEDATA_MCP_PORT` | HTTP | `8080` | Bind port |
+| `FINEDATA_MCP_DEALER_HOSTS` | no | — | Comma-separated dealer hosts; a request on one of them calls the gateway over that host and reports that host (not our brand) in `initialize` (must mirror the gateway's `EXT_BILLING_HOSTS`) |
 | `FINEDATA_OAUTH_ISSUER` | remote OAuth | — | AS URL (gateway) |
 | `FINEDATA_MCP_RESOURCE_URL` | remote OAuth | — | Public MCP URL |
 | `FINEDATA_JWT_SECRET` | remote OAuth | — | Verify `aud=mcp` JWTs |
@@ -120,10 +121,33 @@ Async/batch: no `csv`/`xlsx` formats (sync only).
 finedata-mcp --transport http --host 0.0.0.0 --port 8080
 ```
 
+Each caller sends their own key: `Authorization: Bearer fd_...` (or `x-api-key`).
+Tool calls without one are refused with a 401 error; `FINEDATA_API_KEY` set on
+the server is not used for HTTP callers. For OAuth, set both
+`FINEDATA_OAUTH_ISSUER` and `FINEDATA_MCP_RESOURCE_URL`.
+
 Health: `GET /health`. Protected resource metadata is served at the path-scoped
 URL for the endpoint — `GET /.well-known/oauth-protected-resource/mcp` — because
 `FINEDATA_MCP_RESOURCE_URL` carries the `/mcp` path. Clients normally find it
 from the `WWW-Authenticate` header on a `401` rather than guessing.
+
+## A2A (Agent-to-Agent)
+
+The same HTTP server exposes the A2A 1.0 JSON-RPC binding for one skill:
+
+- `POST /a2a` — `SendMessage` with a text part containing a URL, or a data part
+  `{"url": "...", "formats": ["markdown"]}`. The reply is a `Message` whose part
+  holds the page as markdown (or the requested formats).
+- `GET /.well-known/agent-card.json` — the Agent Card. `streaming` and
+  `pushNotifications` are `false`; the single skill is `scrape_url`.
+
+Auth is the caller's own FineData API key, read from the request's
+`Authorization: Bearer fd_...` (or `x-api-key`) header and forwarded to the
+gateway, which decides `is_active` / ban / `payment_blocked`. The server's
+`FINEDATA_API_KEY` is not used for A2A, so an anonymous call cannot spend it.
+Calls are synchronous and stateless: no tasks are stored, and `GetTask` /
+`CancelTask` answer `Task not found`. Push notifications and callback URLs are
+not accepted at all.
 
 ## Support
 

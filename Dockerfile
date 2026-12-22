@@ -13,6 +13,9 @@ ENV PYTHONPATH=/app/src
 ENV FINEDATA_MCP_HOST=0.0.0.0
 ENV FINEDATA_MCP_PORT=8080
 
+# Import smoke: a bad install (or a bad A2A import) must fail the build, not the pod.
+RUN python -c "import mcp_server.a2a_app"
+
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
